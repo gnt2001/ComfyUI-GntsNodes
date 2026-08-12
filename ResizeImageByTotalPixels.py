@@ -41,7 +41,7 @@ class ResizeImageByTotalPixels:
         
         # 4. 执行缩放 (PyTorch 期望 [B, C, H, W])
         img = image.permute(0, 3, 1, 2)
-        img = F.interpolate(img, size=(final_h, final_w), mode='bicubic', align_corners=False)
+        img = F.interpolate(img, size=(final_h, final_w), mode='bicubic', align_corners=False, antialias=True)
         img = img.permute(0, 2, 3, 1)
         
         return (img, final_w, final_h)
