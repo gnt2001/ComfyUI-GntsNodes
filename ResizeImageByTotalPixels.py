@@ -1,7 +1,7 @@
-import torch
-import torch.nn.functional as F
 import math
-#from torchvision.transforms.v2 import functional as TVF
+import torch
+from torchvision.transforms.v2 import functional as TVF
+
 
 class ResizeImageByTotalPixels:
     def __init__(self):
@@ -12,8 +12,23 @@ class ResizeImageByTotalPixels:
         return {
             "required": {
                 "image": ("IMAGE",),
-                "total_pixels": ("INT", {"default": 614400, "min": 345600, "max": 2073600, "step": 1}),
-                "padding": ("INT", {"default": 16, "min": 1, "max": 64, "step": 1}),
+                "megapixels": (
+                    "FLOAT",
+                    {
+                        "default": 0.5,
+                        "min": 0.2,
+                        "max": 2.2,
+                        "step": 0.01,
+                    },
+                ),
+                "resolution_steps": (
+                    ["8", "16", "32", "64"],
+                    {"default": "32"},
+                ),
+                "keep_aspect": (
+                    "BOOLEAN",
+                    {"default": True},
+                ),
             },
         }
 
@@ -22,28 +37,53 @@ class ResizeImageByTotalPixels:
     FUNCTION = "resize"
     CATEGORY = "image/upscaling"
 
-    def resize(self, image, total_pixels, padding):
+    def resize(self, image, megapixels, resolution_steps, keep_aspect=True):
         # image shape is [B, H, W, C]
         _, h, w, _ = image.shape
-        
-        # 1. 计算当前总像素和缩放比例
-        # 设缩放系数为 s, 则 (w*s) * (h*s) = total_pixels
-        # s^2 = total_pixels / (w*h)
-        current_pixels = w * h
-        scale = math.sqrt(total_pixels / current_pixels)
-        
-        # 2. 计算初步缩放后的尺寸
-        new_w = w * scale
-        new_h = h * scale
-        
-        # 3. 对齐 padding (向上取整到 padding 的倍数)
-        final_w = int(round(new_w / padding) * padding)
-        final_h = int(round(new_h / padding) * padding)
-        
-        # 4. 执行缩放 (PyTorch 期望 [B, C, H, W])
+        target_pixels = megapixels * 1_000_000
+        step = int(resolution_steps)
+
+        # 1. 根据目标总像素与原始长宽比计算理想宽高
+        aspect_ratio = w / h
+        raw_w = math.sqrt(target_pixels * aspect_ratio)
+        raw_h = math.sqrt(target_pixels / aspect_ratio)
+
+        # 2. 对齐 resolution_steps 倍数
+        final_w = max(step, int(round(raw_w / step) * step))
+        final_h = max(step, int(round(raw_h / step) * step))
+
+        # 转为 [B, C, H, W] 进行缩放
         img = image.permute(0, 3, 1, 2)
-        img = F.interpolate(img, size=(final_h, final_w), mode='bicubic', align_corners=False, antialias=True)
-        #img = TVF.resize(img, size=[final_h, final_w], interpolation=TVF.InterpolationMode.LANCZOS, antialias=True)
-        img = img.permute(0, 2, 3, 1)
-        
+
+        if not keep_aspect:
+            img = TVF.resize(
+                img,
+                size=[final_h, final_w],
+                interpolation=TVF.InterpolationMode.LANCZOS,
+                antialias=True,
+            )
+        else:
+            # 严格保持长宽比：先缩放到完整覆盖 (final_w, final_h)，再居中裁剪
+            crop_w = final_h * aspect_ratio
+            if crop_w >= final_w:
+                scaled_h = final_h
+                scaled_w = max(final_w, int(round(crop_w)))
+            else:
+                scaled_w = final_w
+                scaled_h = max(final_h, int(round(final_w / aspect_ratio)))
+
+            img = TVF.resize(
+                img,
+                size=[scaled_h, scaled_w],
+                interpolation=TVF.InterpolationMode.LANCZOS,
+                antialias=True,
+            )
+
+            top = (scaled_h - final_h) // 2
+            left = (scaled_w - final_w) // 2
+            img = img[:, :, top : top + final_h, left : left + final_w]
+
+        # 还原为 ComfyUI 的 [B, H, W, C]，并 clamp 防止 Lanczos 轻微过冲
+        img = img.permute(0, 2, 3, 1).clamp(0.0, 1.0)
+
         return (img, final_w, final_h)
